@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>QuestReader v4.2</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    
+    <!-- Babel -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- JSZip & ePub.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.1.5/jszip.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/epubjs/dist/epub.min.js"></script>
+
+    <!-- LocalForage -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/localforage/1.10.0/localforage.min.js"></script>
+
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <style>
+        body, html {
+            height: 100%; width: 100%; overflow: hidden; user-select: none;
+        }
+
+        /* Mode Styles */
+        body.mode-normal { background-color: #111827; color: #e5e7eb; }
+        body.mode-passthrough { background-color: transparent !important; color: #ffffff; }
+        .epub-view > iframe { border: none !important; }
+
+        /* Navigation Zones (Click to Turn Page) */
+        .nav-zone {
+            position: absolute; top: 0; bottom: 0; width: 15%; z-index: 40;
+            display: flex; align-items: center; justify-content: center; cursor: pointer;
+            transition: background 0.2s;
+        }
+        .nav-zone:hover { background-color: rgba(255, 255, 255, 0.05); }
+        .nav-zone i { opacity: 0; transform: scale(1.5); transition: opacity 0.2s; }
+        .nav-zone:hover i { opacity: 0.8; }
+
+        /* --- AUTO-HIDE MENUS --- */
+        
+        /* Top Zone */
+        .top-trigger-zone {
+            position: absolute; top: 0; left: 0; right: 0; height: 15vh; z-index: 60;
+            display: flex; justify-content: center; align-items: flex-start;
+        }
+        .top-bar { 
+            margin-top: 20px;
+            transform: translateY(-150%); 
+            transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1); 
+        }
+        .top-trigger-zone:hover .top-bar { transform: translateY(0); }
+
+        /* Bottom Zone */
+        .bottom-trigger-zone {
+            position: absolute; bottom: 0; left: 0; right: 0; height: 20vh; z-index: 60;
+            display: flex; align-items: flex-end; justify-content: center; pointer-events: none;
+        }
+        .bottom-trigger-zone > div { pointer-events: auto; }
+        .bottom-bar {
+            margin-bottom: 30px;
+            transform: translateY(150%); 
+            opacity: 0; 
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+        .bottom-trigger-zone:hover .bottom-bar { transform: translateY(0); opacity: 1; }
+
+        /* Loader */
+        .loader {
+            border: 4px solid rgba(255,255,255,0.1); border-left-color: #60a5fa;
+            border-radius: 50%; width: 40px; height: 40px; animation: spin 1s linear infinite;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+    </style>
+</head>
+<body class="mode-normal">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        localforage.config({ name: 'QuestReaderLibrary', storeName: 'books' });
+
+        // --- HELPER: Toast Notification ---
+        const Toast = ({ message }) => (
+            <div className="fixed top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 z-[100] bg-black/90 backdrop-blur px-6 py-4 rounded-xl shadow-2xl border border-white/20 animate-pulse">
+                <div className="flex items-center gap-3 text-white font-bold text-lg">
+                    <i data-lucide="check-circle" className="text-green-400"></i>
+                    {message}
+                </div>
+            </div>
+        );
+
+        // --- HELPER: Sidebar for TOC/Bookmarks ---
+        const Sidebar = ({ title, items, onClose, onItemClick, emptyMsg }) => (
+            <div className="absolute left-0 top-0 bottom-0 w-80 bg-gray-900/95 backdrop-blur z-[80] p-4 flex flex-col border-r border-gray-700 animate-fade-in shadow-2xl">
+                <div className="flex justify-between items-center mb-4 border-b border-gray-700 pb-2">
+                    <h3 className="font-bold text-xl text-white">{title}</h3>
+                    <button onClick={onClose} className="p-2 hover:bg-white/10 rounded-full"><i data-lucide="x" className="text-white w-6 h-6"></i></button>
+                </div>
+                <div className="overflow-y-auto flex-1 space-y-1">
+                    {items.length === 0 && <p className="text-gray-500 text-center mt-10">{emptyMsg}</p>}
+                    {items.map((item, i) => (
+                        <button key={i} onClick={() => onItemClick(item)} className="w-full text-left text-gray-300 py-3 px-3 hover:bg-white/10 rounded-lg text-sm truncate transition-colors flex justify-between items-center group">
+                            <span className="truncate flex-1">{item.label}</span>
+                            {item.sub && <span className="text-xs text-gray-500 group-hover:text-gray-300 ml-2">{item.sub}</span>}
+                        </button>
+                    ))}
+                </div>
+            </div>
+        );
+
+        // --- MAIN APP ---
+        const App = () => {
+            const [view, setView] = useState('library'); 
+            const [library, setLibrary] = useState([]);
+            const [currentBookData, setCurrentBookData] = useState(null);
+            const [isPassthrough, setIsPassthrough] = useState(false);
+            const [loading, setLoading] = useState(false);
+            const [loadingMsg, setLoadingMsg] = useState('');
+
+            // Force refresh icons on every render
+            useEffect(() => { if(window.lucide) window.lucide.createIcons(); });
+
+            useEffect(() => {
+                document.body.className = isPassthrough ? 'mode-passthrough' : 'mode-normal';
+            }, [isPassthrough]);
+
+            useEffect(() => { loadLibrary(); }, []);
+
+            const loadLibrary = async () => {
+                const keys = await localforage.keys();
+                const books = [];
+                for (const key of keys) {
+                    if (key.endsWith('_meta')) {
+                        const meta = await localforage.getItem(key);
+                        if (meta) books.push({ ...meta, id: key.replace('_meta', '') });
+                    }
+                }
+                setLibrary(books.sort((a, b) => b.timestamp - a.timestamp));
+            };
+
+            const handleFileUpload = async (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                setLoading(true); setLoadingMsg('Importing...');
+                try {
+                    const id = Date.now().toString();
+                    const meta = {
+                        title: file.name.replace('.epub', ''),
+                        dateAdded: new Date().toLocaleDateString(),
+                        timestamp: Date.now(),
+                        size: (file.size / 1024 / 1024).toFixed(2) + ' MB',
+                        lastLocation: null, 
+                        bookmarks: []
+                    };
+                    await localforage.setItem(id, file);
+                    await localforage.setItem(id + '_meta', meta);
+                    await loadLibrary();
+                } catch (err) { alert("Storage Error: " + err); }
+                setLoading(false);
+            };
+
+            const deleteBook = async (id, e) => {
+                e.stopPropagation();
+                if (!confirm("Delete book?")) return;
+                await localforage.removeItem(id);
+                await localforage.removeItem(id + '_meta');
+                loadLibrary();
+            };
+
+            const openBook = async (id) => {
+                setLoading(true); setLoadingMsg('Opening...');
+                try {
+                    const blob = await localforage.getItem(id);
+                    const meta = await localforage.getItem(id + '_meta');
+                    if (blob) {
+                        setCurrentBookData({ blob, meta, id });
+                        setView('reader');
+                    }
+                } catch (err) { console.error(err); }
+                setLoading(false);
+            };
+
+            return (
+                <div className="h-screen w-screen relative overflow-hidden">
+                    {loading && (
+                        <div className="absolute inset-0 z-[100] flex flex-col items-center justify-center bg-black/80 backdrop-blur">
+                            <div className="loader mb-4"></div>
+                            <p className="text-white font-bold">{loadingMsg}</p>
+                        </div>
+                    )}
+
+                    {view === 'library' && (
+                        <div className="h-full flex flex-col p-6 bg-gray-900 text-white">
+                            <div className="flex justify-between items-center mb-6 bg-gray-800 p-4 rounded-xl shadow-lg">
+                                <h1 className="text-2xl font-bold text-blue-400 tracking-wider">LIBRARY</h1>
+                                <label className="bg-blue-600 hover:bg-blue-500 px-6 py-3 rounded-lg font-bold cursor-pointer flex gap-2 items-center transition-transform active:scale-95">
+                                    <i data-lucide="upload" className="w-5 h-5"></i> Import EPUB
+                                    <input type="file" accept=".epub" onChange={handleFileUpload} className="hidden" />
+                                </label>
+                            </div>
+                            <div className="flex-1 overflow-y-auto grid grid-cols-1 md:grid-cols-3 gap-4 pb-20">
+                                {library.map(book => (
+                                    <div key={book.id} onClick={() => openBook(book.id)} className="bg-gray-800 p-5 rounded-xl hover:bg-gray-700 cursor-pointer transition-all border border-transparent hover:border-blue-500/30 relative group">
+                                        <h3 className="font-bold text-lg line-clamp-2 mb-2">{book.title}</h3>
+                                        <div className="flex justify-between items-end mt-4">
+                                            <div>
+                                                <p className="text-gray-400 text-xs">{book.size}</p>
+                                                {book.lastLocation && <p className="text-blue-400 text-xs mt-1 font-bold">Resume available</p>}
+                                            </div>
+                                            <button onClick={(e) => deleteBook(book.id, e)} className="p-2 text-gray-500 hover:text-red-400 hover:bg-black/20 rounded-full transition-colors">
+                                                <i data-lucide="trash-2" className="w-5 h-5"></i>
+                                            </button>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+
+                    {view === 'reader' && (
+                        <Reader 
+                            bookData={currentBookData} 
+                            isPassthrough={isPassthrough} 
+                            togglePassthrough={() => setIsPassthrough(!isPassthrough)}
+                            goHome={() => { loadLibrary(); setView('library'); }}
+                        />
+                    )}
+                </div>
+            );
+        };
+
+        // --- READER COMPONENT ---
+        const Reader = ({ bookData, isPassthrough, togglePassthrough, goHome }) => {
+            const viewerRef = useRef(null);
+            const [rendition, setRendition] = useState(null);
+            const [fontSize, setFontSize] = useState(120);
+            const [locationLabel, setLocationLabel] = useState('');
+            const [currentCfi, setCurrentCfi] = useState(null);
+            const [toc, setToc] = useState([]);
+            const [sidebarMode, setSidebarMode] = useState(null);
+            const [bookmarks, setBookmarks] = useState(bookData.meta.bookmarks || []);
+            const [toast, setToast] = useState(null);
+
+            useEffect(() => { if(window.lucide) window.lucide.createIcons(); });
+
+            // Initialize Book
+            useEffect(() => {
+                const book = ePub(bookData.blob);
+                const rend = book.renderTo(viewerRef.current, {
+                    width: "100%", height: "100%", flow: "paginated", manager: "default"
+                });
+                setRendition(rend);
+
+                // Auto Resume
+                const startLocation = bookData.meta.lastLocation || undefined;
+                rend.display(startLocation);
+
+                book.loaded.navigation.then(nav => setToc(nav.toc));
+
+                rend.on("relocated", (loc) => {
+                    const cfi = loc.start.cfi;
+                    setCurrentCfi(cfi);
+                    setLocationLabel(loc.start.location > 0 ? `Page ${loc.start.location}` : '');
+                    
+                    localforage.getItem(bookData.id + '_meta').then(meta => {
+                        if (meta) {
+                            meta.lastLocation = cfi;
+                            localforage.setItem(bookData.id + '_meta', meta);
+                        }
+                    });
+                });
+                return () => book.destroy();
+            }, [bookData.id]);
+
+            // Styles
+            useEffect(() => {
+                if (rendition) applyStyle(rendition, fontSize, isPassthrough);
+            }, [isPassthrough, fontSize, rendition]);
+
+            const applyStyle = (rend, size, passthrough) => {
+                const theme = passthrough ? {
+                    "p, li, span": { "color": "#ffffff !important", "font-weight": "600 !important", "text-shadow": "2px 2px 3px #000000 !important" },
+                    "h1, h2, h3": { "color": "#60a5fa !important", "text-shadow": "2px 2px 3px #000000 !important" },
+                } : {
+                    "p, li, span": { "color": "#d1d5db !important" },
+                    "h1, h2, h3": { "color": "#f3f4f6 !important" },
+                    "body": { "background-color": "#111827 !important" }
+                };
+                rend.themes.default({
+                    "p": { "font-family": "sans-serif !important", "font-size": `${size}% !important`, "line-height": "1.6 !important", ...theme["p, li, span"] },
+                    ...theme
+                });
+            };
+
+            const addBookmark = async () => {
+                if (!currentCfi) return;
+                const newBookmark = {
+                    cfi: currentCfi,
+                    label: locationLabel || `Page Bookmark`,
+                    timestamp: Date.now()
+                };
+                const updatedBookmarks = [newBookmark, ...bookmarks];
+                setBookmarks(updatedBookmarks);
+                const meta = await localforage.getItem(bookData.id + '_meta');
+                if (meta) {
+                    meta.bookmarks = updatedBookmarks;
+                    await localforage.setItem(bookData.id + '_meta', meta);
+                }
+                setToast("Bookmark Saved");
+                setTimeout(() => setToast(null), 2000);
+            };
+
+            const navigateTo = (href) => {
+                rendition.display(href);
+                setSidebarMode(null);
+            };
+
+            return (
+                <div className="h-full w-full relative">
+                    {toast && <Toast message={toast} />}
+
+                    {/* --- TOP MENU (Navigation) --- */}
+                    <div className="top-trigger-zone group">
+                        <div className="top-bar flex items-center gap-2 bg-black/85 backdrop-blur-md border border-white/20 px-4 py-3 rounded-full shadow-2xl pointer-events-auto">
+                            
+                            <button onClick={goHome} className="p-2 hover:bg-white/10 rounded-full text-gray-300 hover:text-white" title="Back to Library">
+                                <i data-lucide="arrow-left" className="w-5 h-5"></i>
+                            </button>
+
+                            <div className="w-px h-6 bg-white/20 mx-1"></div>
+
+                            <button 
+                                onClick={() => setSidebarMode(sidebarMode === 'toc' ? null : 'toc')} 
+                                className={`flex items-center gap-2 px-3 py-2 rounded-lg transition-colors ${sidebarMode === 'toc' ? 'bg-blue-600 text-white' : 'text-gray-200 hover:bg-white/10'}`}
+                            >
+                                <i data-lucide="list" className="w-5 h-5"></i>
+                                <span className="text-sm font-bold hidden md:block">Chapters</span>
+                            </button>
+
+                            <button 
+                                onClick={() => setSidebarMode(sidebarMode === 'bookmarks' ? null : 'bookmarks')} 
+                                className={`flex items-center gap-2 px-3 py-2 rounded-lg transition-colors relative ${sidebarMode === 'bookmarks' ? 'bg-blue-600 text-white' : 'text-gray-200 hover:bg-white/10'}`}
+                            >
+                                <i data-lucide="bookmark" className="w-5 h-5"></i>
+                                <span className="text-sm font-bold hidden md:block">Saved</span>
+                                {bookmarks.length > 0 && <span className="absolute top-1 right-1 w-2 h-2 bg-blue-400 rounded-full shadow-sm"></span>}
+                            </button>
+                        </div>
+                    </div>
+
+                    {/* Page Turn Zones */}
+                    <div className="nav-zone left-0" onClick={() => rendition?.prev()} title="Prev">
+                        <i data-lucide="chevron-left" className="w-20 h-20 text-white drop-shadow-md"></i>
+                    </div>
+                    <div className="nav-zone right-0" onClick={() => rendition?.next()} title="Next">
+                        <i data-lucide="chevron-right" className="w-20 h-20 text-white drop-shadow-md"></i>
+                    </div>
+
+                    {/* Content */}
+                    <div className={`absolute inset-0 z-0 ${!isPassthrough && 'bg-gray-900'}`}>
+                        <div ref={viewerRef} className="h-full w-full"></div>
+                    </div>
+
+                    {/* --- BOTTOM MENU (Settings & Actions) --- */}
+                    <div className="bottom-trigger-zone group">
+                        <div className="bottom-bar bg-black/85 backdrop-blur-xl border border-white/20 px-6 py-3 rounded-2xl flex items-center gap-4 shadow-2xl">
+                            
+                            {/* Add Bookmark */}
+                            <button onClick={addBookmark} className="p-3 rounded-lg text-gray-300 hover:text-yellow-400 hover:bg-white/10 transition-colors" title="Bookmark Current Page">
+                                <i data-lucide="star" className="w-6 h-6"></i>
+                            </button>
+
+                            <div className="w-px h-8 bg-white/20"></div>
+
+                            {/* Fonts */}
+                            <div className="flex items-center gap-2 bg-white/5 rounded-lg p-1">
+                                <button onClick={() => setFontSize(s => Math.max(80, s-10))} className="p-3 hover:bg-white/10 rounded-lg text-gray-300"><i data-lucide="minus" className="w-5 h-5"></i></button>
+                                <span className="font-mono font-bold w-10 text-center text-white">{fontSize}%</span>
+                                <button onClick={() => setFontSize(s => Math.min(300, s+10))} className="p-3 hover:bg-white/10 rounded-lg text-gray-300"><i data-lucide="plus" className="w-5 h-5"></i></button>
+                            </div>
+
+                            <div className="w-px h-8 bg-white/20"></div>
+
+                            {/* Passthrough */}
+                            <button onClick={togglePassthrough} className={`p-3 rounded-lg transition-colors ${isPassthrough ? 'text-blue-400 bg-blue-400/10' : 'text-gray-300 hover:bg-white/10'}`} title="Toggle AR Mode">
+                                <i data-lucide={isPassthrough ? "glasses" : "monitor"} className="w-6 h-6"></i>
+                            </button>
+
+                            {/* Progress */}
+                            {locationLabel && (
+                                <span className="ml-2 text-xs text-gray-400 font-mono bg-black/50 px-2 py-1 rounded">{locationLabel}</span>
+                            )}
+                        </div>
+                    </div>
+
+                    {/* Sidebar Overlays */}
+                    {sidebarMode === 'toc' && (
+                        <Sidebar 
+                            title="Table of Contents" 
+                            items={toc} 
+                            onClose={() => setSidebarMode(null)} 
+                            onItemClick={(item) => navigateTo(item.href)}
+                            emptyMsg="No chapters found."
+                        />
+                    )}
+
+                    {sidebarMode === 'bookmarks' && (
+                        <Sidebar 
+                            title="Your Bookmarks" 
+                            items={bookmarks.map(b => ({ label: b.label, sub: new Date(b.timestamp).toLocaleDateString(), href: b.cfi }))} 
+                            onClose={() => setSidebarMode(null)} 
+                            onItemClick={(item) => navigateTo(item.href)}
+                            emptyMsg="No bookmarks yet."
+                        />
+                    )}
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
